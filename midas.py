@@ -728,26 +728,40 @@ async def balance_sync_monitor():
                 discord_id = sub.get("discord_id")
                 tt_secret  = sub.get("tastytrade_client_secret")
                 tt_refresh = sub.get("tastytrade_refresh_token")
-                if not discord_id or not tt_secret or not tt_refresh:
+                # Some subscribers connected via the web app without ever
+                # linking Discord and have discord_id == "". They still have
+                # a real account_number/user_id — fall back to that as the
+                # update key instead of skipping them forever (previously
+                # `if not discord_id: continue` silently dropped every one of
+                # these accounts from balance sync indefinitely).
+                update_key = discord_id or sub.get("account_number") or sub.get("user_id")
+                if not update_key or not tt_secret or not tt_refresh:
                     continue
                 try:
                     executor = UserTradeExecutor(tt_secret, tt_refresh)
                     try:
                         await executor.connect(account_number=sub.get("account_number"))
                         balance = await executor.get_balance()
-                        await ac.update_subscriber(discord_id, {
+                        updates = {
                             "account_balance": balance,
                             "account_number": executor.account.account_number,
                             "balance_updated_at": datetime.now(timezone.utc).isoformat(),
-                        })
+                        }
+                        if discord_id:
+                            await ac.update_subscriber(discord_id, updates)
+                        else:
+                            await ac.update_subscriber_by_key(update_key, updates)
                     finally:
                         await executor.close()
                 except Exception as e:
                     err_str = str(e)
                     if 'invalid_grant' in err_str.lower() or 'invalid jwt' in err_str.lower():
-                        spawn_task(notify_credentials_expired(discord_id, sub.get("display_name", "Subscriber")))
+                        if discord_id:
+                            spawn_task(notify_credentials_expired(discord_id, sub.get("display_name", "Subscriber")))
+                        else:
+                            log.warning(f"balance_sync: credentials expired for {update_key} (no discord_id to notify)")
                     else:
-                        log.warning(f"balance_sync failed for {discord_id}: {e}")
+                        log.warning(f"balance_sync failed for {update_key}: {e}")
         except Exception as e:
             log.warning(f"balance_sync_monitor loop error: {e}")
         await asyncio.sleep(BALANCE_SYNC_INTERVAL_S)

@@ -91,6 +91,11 @@ class AlertsCommandClient:
         """Update a subscriber's settings (limit_price, auto_trade, etc.)."""
         await self._post(f"/midas/subscribers/{discord_id}", updates)
 
+    async def update_subscriber_by_key(self, key: str, updates: dict):
+        """Same as update_subscriber but matches by account_number or user_id —
+        use this when discord_id is blank (subscriber never linked Discord)."""
+        await self._post(f"/midas/subscribers/by-key/{key}", updates)
+
     async def sync_member(self, member: discord.Member, action: str):
         """
         POST to /midas/members when a user gains or loses the NDX Trader role.
