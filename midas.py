@@ -682,6 +682,28 @@ def clear_active_trade(discord_id: str):
 _processed_alert_ids: set = set()
 _processed_alert_date = None
 
+# ── Per-account trade-in-flight lock ────────────────────────────────────────────
+# The broker-position check in trade_one() alone is NOT atomic: if two separate
+# alert messages land close together (e.g. a relay duplicate, or two different
+# webhook sources both firing — this happened for real when Pipedream came back
+# online while a bypass relay was also active, double-firing every account),
+# asyncio.gather runs trade_one for every subscriber concurrently per alert, and
+# a second overlapping on_message's trade_one can check get_open_option_positions()
+# and see nothing yet, because the FIRST trade_one's order was accepted but not
+# filled/visible as a position yet. Both then place an order — a real double
+# trade on the account. A lock held for the full duration of the broker check +
+# placement closes this race regardless of how many duplicate alerts arrive or
+# from how many sources.
+_trade_locks: dict = {}
+
+def _get_trade_lock(discord_id: str):
+    lock = _trade_locks.get(discord_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _trade_locks[discord_id] = lock
+    return lock
+
+
 
 # ── Account Balance Sync Monitor ────────────────────────────────────────────────
 # Keeps midas_subscribers.account_balance / account_number fresh so the admin
@@ -1292,7 +1314,7 @@ async def on_message(message: discord.Message):
             return
 
         # ── Execute ALL accounts simultaneously via asyncio.gather ────────────
-        async def trade_one(sub):
+        async def _trade_one_inner(sub):
             discord_id   = sub.get("discord_id")
             tt_secret    = sub.get("tastytrade_client_secret")
             tt_refresh   = sub.get("tastytrade_refresh_token")
@@ -1404,6 +1426,33 @@ async def on_message(message: discord.Message):
                     )
                 if executor is not None:
                     await executor.close()
+
+        async def trade_one(sub):
+            # Per-account lock: see _get_trade_lock comment above. Holds for
+            # the FULL duration of _trade_one_inner (broker position check +
+            # order placement), so a second concurrent alert for the same
+            # account — from a relay duplicate or two webhook sources both
+            # firing — cannot race past the broker-position check before the
+            # first trade's order is visible as a position.
+            discord_id_for_lock = sub.get("discord_id") or sub.get("account_number") or sub.get("display_name", "Subscriber")
+            async with _get_trade_lock(discord_id_for_lock):
+                # Instant, broker-API-independent guard: register_active_trade()
+                # updates _active_trades synchronously inside this same locked
+                # section on a successful trade, so by the time a second
+                # (now-serialized) call for this account acquires the lock,
+                # this check is already accurate — it does NOT depend on the
+                # broker's position feed having caught up to a just-placed,
+                # possibly-still-pending order (get_open_option_positions()
+                # alone can lag behind an accepted-but-unfilled order).
+                discord_id = sub.get("discord_id")
+                if discord_id and discord_id in _active_trades:
+                    log.warning(
+                        f"Skipping trade for {discord_id} — already has an open "
+                        f"position registered this session (caught by in-memory "
+                        f"guard before the broker-position check even ran)."
+                    )
+                    return
+                await _trade_one_inner(sub)
 
         # Fire all trades at the same moment
         await asyncio.gather(*[trade_one(sub) for sub in eligible], return_exceptions=True)
